@@ -1,0 +1,244 @@
+// =============================================================================
+//  Casca Loan Origination — Workflow Engine Data Model
+// =============================================================================
+//  Two logical databases, one schema for v1:
+//
+//    1. METADATA  → the *recipes*. Workflow definitions (the DAG). Write-light,
+//                   read-heavy, strongly consistent, cacheable. Rarely changes.
+//
+//    2. INSTANCE  → the *live state*. Each running loan application, its current
+//                   node, accumulated context, per-task execution rows, and an
+//                   immutable audit trail. Write-heavy, partitionable by
+//                   instance id (no cross-instance transactions needed).
+//
+//  INTERVIEW NOTE: For v1 we keep both in one DB (two sets of tables). If
+//  instance write-load becomes a bottleneck we partition the instance tables by
+//  bankId, or migrate them to DynamoDB (partition key = instanceId). That's a
+//  scaling conversation, not a day-one decision. Casca is ~100–1000 loans/day per
+//  bank, not 1M docs/day, so a single relational DB is the pragmatic choice.
+//
+//  DATASTORE NOTE: this schema targets SQLite so the LLD runs with zero infra
+//  (`prisma migrate dev` against a local file). SQLite has two limitations we
+//  work around, both of which are one-line changes for Postgres:
+//    * No native `enum` → status fields are `String`; the allowed values live in
+//      the app-level union types in src/workflow/types.ts (single source of truth).
+//    * No `Json` type    → JSON columns are `String`; we JSON.stringify/parse at
+//      the repository boundary (see prismaRepositosry.ts).
+//  On Postgres you'd switch the provider, restore the enums, and use `Json`.
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================================
+//  METADATA DB — Workflow Definitions (the DAG recipe)
+// =============================================================================
+
+/// A versioned, bank-scoped workflow recipe. The DAG itself (nodes + edges) is
+/// stored as JSON because the *shape* of a DAG is data, not schema — banks can
+/// author their own loan products without us shipping a migration.
+///
+/// We never mutate a published definition. To change a workflow you create a new
+/// `version`. In-flight instances keep pointing at the version they started on,
+/// so a recipe change never corrupts a loan that's mid-origination. This is the
+/// single most important property for an auditable fintech system: an
+/// application's behaviour is reproducible forever.
+model WorkflowDefinition {
+  id          String   @id @default(uuid())
+  bankId      String // multi-tenant: every recipe belongs to exactly one bank
+  name        String // e.g. "SBA 7(a)", "Equipment Loan", "Line of Credit"
+  version     Int // immutable; new behaviour ⇒ new version row
+  description String?
+
+  startNodeId String // entry node of the DAG
+  nodes       String // JSON-encoded TaskNode[] — see src/workflow/types.ts (Json on Postgres)
+  edges       String // JSON-encoded Edge[]     — directed, optionally conditional
+
+  isPublished Boolean  @default(false) // draft recipes can't start instances
+  createdAt   DateTime @default(now())
+
+  instances WorkflowInstance[]
+
+  // One published row per (bank, name, version). Lets the cache key be stable
+  // and prevents two definitions from racing to the same identity.
+  @@unique([bankId, name, version])
+  // Dashboard query: "list this bank's loan products".
+  @@index([bankId, isPublished])
+}
+
+// =============================================================================
+//  INSTANCE DB — Running workflows (one row per loan application)
+// =============================================================================
+
+/// The live state of a single loan application moving through its DAG.
+///
+/// `context` is the accumulated "scratchpad" — outputs of completed tasks that
+/// downstream tasks read (KYB result, extracted income, credit score, …). It is
+/// the workflow's working memory.
+///
+/// `version` is an OPTIMISTIC LOCK. Every advance() does
+///   UPDATE ... SET ..., version = version + 1 WHERE id = ? AND version = ?
+/// so two concurrent advances can't both win — the loser sees 0 rows updated and
+/// retries against fresh state. This is how we stay correct without long-held
+/// row locks.
+model  WorkflowInstance {
+  id           String             @id @default(uuid())
+  definitionId String
+  definition   WorkflowDefinition @relation(fields: [definitionId], references: [id])
+  bankId       String // denormalised from definition for cheap per-bank queries
+
+  status        String // InstanceStatus union (types.ts): RUNNING | WAITING_HUMAN | COMPLETED | FAILED | CANCELLED
+  currentNodeId String? // null once terminal; for fan-out, "current" lives on Task rows
+  context       String @default("{}") // JSON-encoded accumulated task outputs (Json on Postgres)
+
+  version Int @default(0) // optimistic-lock counter
+
+  // Idempotency at the *instance* level: a client-supplied key that makes
+  // "create application" safe to retry. Double-clicking Submit returns the same
+  // instance instead of opening a second loan file.
+  idempotencyKey String @unique
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  tasks       Task[]
+  transitions StateTransition[]
+  documents   Document[]
+
+  // Dashboard: "show me all RUNNING / WAITING_HUMAN applications for this bank".
+  @@index([bankId, status])
+}
+
+/// Lifecycle of a whole application (InstanceStatus union in src/workflow/types.ts):
+///   RUNNING       — at least one automated task is executing or queued
+///   WAITING_HUMAN — parked on a human task (underwriter review, applicant e-sign);
+///                   called out explicitly because the orchestrator is doing nothing,
+///                   just waiting for an API call from a person
+///   COMPLETED     — reached a terminal "happy" node (FUNDED)
+///   FAILED        — a non-retryable task or exhausted retries; needs ops attention
+///   CANCELLED     — operator/applicant abandoned the application
+
+// =============================================================================
+//  Task — one execution of one DAG node for one instance
+// =============================================================================
+
+/// A Task is the unit the orchestrator dispatches and a Worker fulfils.
+///
+/// CRITICAL DESIGN POINT (the senior-sounding insight): a *human* task and an
+/// *automated* task are the same row. The only difference is who eventually
+/// calls POST /tasks/:id/complete — a service, or an underwriter clicking a
+/// button. The orchestrator does not care. `assignedTo` + the human-queue index
+/// are the only human-specific fields.
+model Task {
+  id                 String           @id @default(uuid())
+  workflowInstanceId String
+  workflowInstance   WorkflowInstance @relation(fields: [workflowInstanceId], references: [id])
+
+  nodeId   String // which DAG node this task fulfils
+  taskType String // "kyb_check", "doc_extraction", "underwriter_review", …
+  kind     String // TaskKind union (types.ts): AUTOMATED | HUMAN (drives dispatch + UI, not completion path)
+
+  status String @default("PENDING") // TaskStatus union (types.ts) — see enum-comment below
+  input  String // JSON-encoded resolved inputs (slice of instance.context); Json on Postgres
+  output String? // JSON-encoded result on success; consumed back into instance.context
+
+  // Idempotency at the *task* level. Threaded into every external call so a
+  // retry of, say, the KYB worker doesn't charge Middesk twice.
+  idempotencyKey String @unique
+
+  // Retry / timeout bookkeeping. The orchestrator owns the policy; the row
+  // records where we are in it.
+  attemptNumber Int       @default(1)
+  maxAttempts   Int       @default(5)
+  nextRetryAt   DateTime? // set when a retryable failure schedules a backoff
+  timeoutAt     DateTime? // a sweeper fails tasks that blow past this
+
+  // Async / human waiting. When a worker kicks off out-of-band work (a Middesk
+  // webhook, a human review) the task sits in WAITING and we record a token so
+  // the eventual callback can be matched and verified.
+  waitToken String? @unique
+
+  // Human-task fields. Null for automated tasks.
+  assignedTo String? // user id of the underwriter/officer who owns it
+  dueAt      DateTime? // SLA for the human queue
+
+  version Int @default(0) // optimistic lock — see WorkflowInstance.version
+
+  startedAt   DateTime?
+  completedAt DateTime?
+  createdAt   DateTime  @default(now())
+
+  // "Where is loan X right now / what's outstanding?"
+  @@index([workflowInstanceId, status])
+  // The underwriter's work queue: their open human tasks, soonest-due first.
+  @@index([assignedTo, status])
+  // The retry sweeper: find tasks whose backoff has elapsed.
+  @@index([status, nextRetryAt])
+  // The timeout sweeper: find tasks past their deadline.
+  @@index([status, timeoutAt])
+}
+
+// TaskKind union (types.ts): AUTOMATED | HUMAN
+// TaskStatus union (types.ts):
+//   PENDING      — created, not yet dispatched
+//   IN_PROGRESS  — worker is actively executing
+//   WAITING      — parked on async work (webhook) or a human (review)
+//   COMPLETED    — success; output recorded
+//   FAILED       — retryable failure scheduled, or permanently failed
+//   DEAD_LETTER  — retries exhausted; escalated for manual intervention
+//   CANCELLED    — instance was cancelled out from under it
+
+// =============================================================================
+//  StateTransition — immutable audit trail
+// =============================================================================
+
+/// Append-only. Never updated, never deleted. Every status change on an instance
+/// writes one row inside the SAME transaction that performed the change, so the
+/// audit log can never drift from reality. Banks and regulators require this:
+/// "prove who approved this loan, when, and on what basis."
+model StateTransition {
+  id                 String           @id @default(uuid())
+  workflowInstanceId String
+  workflowInstance   WorkflowInstance @relation(fields: [workflowInstanceId], references: [id])
+
+  fromStatus String
+  toStatus   String
+  actor      String // user id, service name, or "system"
+  reason     String? // human-readable cause (e.g. "credit score below threshold")
+  payload    String? // JSON-encoded data that justified the transition (decision, scores…); Json on Postgres
+
+  createdAt DateTime @default(now())
+
+  // Render an application's full history in chronological order.
+  @@index([workflowInstanceId, createdAt])
+}
+
+// =============================================================================
+//  Document — metadata only; the bytes live in S3
+// =============================================================================
+
+/// We store the S3 *key* and extraction status, never the file itself. The file
+/// is uploaded by the browser straight to S3 via a presigned URL and never
+/// transits our API. This row is created when the client confirms the upload.
+model Document {
+  id                 String           @id @default(uuid())
+  workflowInstanceId String
+  workflowInstance   WorkflowInstance @relation(fields: [workflowInstanceId], references: [id])
+
+  docType          String // "tax_return", "bank_statement", "drivers_license", …
+  s3Key            String           @unique // applications/<id>/<uuid>-<filename>
+  contentType      String
+  sizeBytes        Int?
+  uploadedBy       String // applicant/officer id
+  uploadedAt       DateTime @default(now())
+  extractionStatus String   @default("PENDING") // PENDING | PROCESSING | COMPLETED | FAILED
+  extractedData    String? // JSON-encoded structured output from Textract / extraction worker
+
+  @@index([workflowInstanceId, docType])
+}

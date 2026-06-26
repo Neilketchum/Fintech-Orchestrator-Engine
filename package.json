@@ -1,0 +1,22 @@
+{
+  "name": "casca-loan-workflow-engine",
+  "version": "1.0.0",
+  "description": "Greenfield loan origination workflow engine — LLD for Casca interview. A DAG-driven, state-machine-based workflow orchestrator with human-in-the-loop tasks, idempotency, and an immutable audit trail.",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "demo": "tsx src/demo.ts",
+    "prisma:generate": "prisma generate",
+    "prisma:migrate": "prisma migrate dev"
+  },
+  "dependencies": {
+    "@prisma/client": "^5.22.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "prisma": "^5.22.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}
