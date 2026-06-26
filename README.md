@@ -1,4 +1,4 @@
-# Casca Loan Origination — Workflow Engine (LLD)
+#  Loan Origination — Workflow Engine (LLD)
 
 A greenfield **workflow automation engine** for bank loan origination, built in
 TypeScript + Prisma. A loan product is a **DAG** of typed tasks; each running
